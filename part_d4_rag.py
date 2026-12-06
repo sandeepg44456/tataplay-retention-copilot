@@ -1,6 +1,6 @@
-import glob, os, re, uuid
+import glob, os, re
+import numpy as np
 import pandas as pd
-import chromadb
 from chromadb.utils import embedding_functions
 import mock_llm
 from llm_client import call_llm
@@ -12,6 +12,13 @@ FALLBACK = "I don't have enough information to answer that."
 EF = embedding_functions.ONNXMiniLM_L6_V2()
 EF_NAME = "ONNXMiniLM_L6_V2"
 print("embedding function used:", EF_NAME, flush=True)
+
+
+def embed(texts):
+    """Embed texts with the ONNX model; return an L2-normalised float matrix."""
+    m = np.array([[float(x) for x in v] for v in EF(list(texts))])
+    return m / np.linalg.norm(m, axis=1, keepdims=True)
+
 
 FILES = sorted(glob.glob("data/policies/*.txt"))
 TEXTS = {os.path.basename(p): open(p).read() for p in FILES}
@@ -29,29 +36,29 @@ def chunk_text(text, size=400, overlap=60):
     return chunks
 
 
+class Store:
+    """Minimal in-memory vector store: chunk texts, sources and a normalised embedding matrix."""
+
+    def __init__(self, docs, sources):
+        self.docs, self.sources, self.vecs = docs, sources, embed(docs)
+
+
 def build(size, overlap):
-    """Build an in-memory cosine Chroma collection from the policy files; return it and per-file chunk counts."""
-    client = chromadb.Client()
-    name = "pol_" + uuid.uuid4().hex[:8]
-    try:
-        col = client.create_collection(name, configuration={"hnsw": {"space": "cosine"}}, embedding_function=EF)
-    except Exception:
-        col = client.create_collection(name, metadata={"hnsw:space": "cosine"}, embedding_function=EF)
-    ids, docs, metas, per = [], [], [], {}
+    """Chunk every policy file and embed the chunks; return the store and per-file chunk counts."""
+    docs, srcs, per = [], [], {}
     for src, text in TEXTS.items():
         ch = chunk_text(text, size, overlap)
         per[src] = len(ch)
-        for i, c in enumerate(ch):
-            ids.append(f"{src}::{i}"); docs.append(c); metas.append({"source": src, "chunk": i})
-    col.add(ids=ids, documents=docs, metadatas=metas)
-    return col, per
+        docs += ch
+        srcs += [src] * len(ch)
+    return Store(docs, srcs), per
 
 
-def retrieve(col, query, k=3):
-    """Return the top-k chunks as dicts with source, similarity (1 - cosine distance) and text."""
-    r = col.query(query_texts=[query], n_results=k)
-    return [{"source": m["source"], "similarity": 1 - d, "text": t}
-            for m, d, t in zip(r["metadatas"][0], r["distances"][0], r["documents"][0])]
+def retrieve(store, query, k=3):
+    """Return the top-k chunks as dicts with source, similarity (cosine) and text."""
+    sims = store.vecs @ embed([query])[0]
+    order = np.argsort(-sims, kind="stable")[:k]
+    return [{"source": store.sources[i], "similarity": float(sims[i]), "text": store.docs[i]} for i in order]
 
 
 def context_block(hits):
